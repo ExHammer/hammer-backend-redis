@@ -8,11 +8,11 @@ The `origin` remote is `git@github.com:ExHammer/hammer-backend-redis.git`, i.e. 
 
 | Item | Value |
 |---|---|
-| Package / app | `:hammer_backend_redis` (version `@version` in `mix.exs`, currently 7.3.0) |
+| Package / app | `:hammer_backend_redis` (version `@version` in `mix.exs`, currently 7.4.0) |
 | Root module | `Hammer.Redis` (mix project: `Hammer.Redis.MixProject`) |
 | Elixir (mix.exs) | `~> 1.14`; dev toolchain in `.tool-versions` / `mise.toml`: Elixir 1.20.4-otp-29, Erlang 29.0.5 |
 | CI matrix | Elixir 1.17-1.20 on OTP 26-29 |
-| Runtime deps | `hammer ~> 7.0` (lock: 7.5.0), `redix ~> 1.5` (lock: 1.9.2) |
+| Runtime deps | `hammer ~> 7.0` (lock: 7.5.1), `redix ~> 1.5` (lock: 1.10.0) |
 | Dev/test deps | `credo`, `dialyxir` (dev only), `ex_doc` (dev only), `benchee` (`:bench` env only) |
 | Redis | **7.0+ required** (`PEXPIREAT ... NX` in fixed window); tests use `redis:latest` |
 | CI | GitHub Actions (`.github/workflows/ci.yml`, `publish.yml`), Dependabot |
