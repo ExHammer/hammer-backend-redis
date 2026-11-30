@@ -134,7 +134,14 @@ defmodule Hammer.Redis.LeakyBucket do
   end
 
   defp eval(connection_name, buckets, timeout) do
-    Hammer.Redis.eval_many!(connection_name, redis_script(), buckets, &script_args/1, timeout)
+    Hammer.Redis.eval_many!(
+      connection_name,
+      script_sha(),
+      script(),
+      buckets,
+      &script_args/1,
+      timeout
+    )
   end
 
   defp script_args({_, leak_rate, capacity, cost}), do: [capacity, leak_rate, cost]
@@ -182,81 +189,85 @@ defmodule Hammer.Redis.LeakyBucket do
   # ARGV) and adds to them only if all of them allow. Returns
   # {1, level_1, ..., level_n} on allow, or {0, wait_ms} with the longest wait
   # among the denying buckets. A single hit is the one-bucket case.
-  defp redis_script do
-    """
-    -- Current time in milliseconds. Whole-second resolution only leaks when
-    -- the second rolls over, so a sub-second wait can't be expressed and a
-    -- caller retrying on one is denied until the next second.
-    local time = redis.call("TIME")
-    local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+  @script """
+  -- Current time in milliseconds. Whole-second resolution only leaks when
+  -- the second rolls over, so a sub-second wait can't be expressed and a
+  -- caller retrying on one is denied until the next second.
+  local time = redis.call("TIME")
+  local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 
-    local states = {}
-    local wait = 0
+  local states = {}
+  local wait = 0
 
-    -- First pass: leak every bucket and check it, writing nothing
-    for i, key in ipairs(KEYS) do
-      local capacity = tonumber(ARGV[3 * i - 2])
-      local leak_rate = tonumber(ARGV[3 * i - 1])
-      local cost = tonumber(ARGV[3 * i])
+  -- First pass: leak every bucket and check it, writing nothing
+  for i, key in ipairs(KEYS) do
+    local capacity = tonumber(ARGV[3 * i - 2])
+    local leak_rate = tonumber(ARGV[3 * i - 1])
+    local cost = tonumber(ARGV[3 * i])
 
-      -- Buckets written before the switch to milliseconds only carry
-      -- `last_update` in seconds; convert it once.
-      local bucket = redis.call("HMGET", key, "level", "last_update_ms", "last_update")
-      local current_level = tonumber(bucket[1]) or 0 -- Default to empty if new
-      local last_update = tonumber(bucket[2])
-      if not last_update then
-        local legacy = tonumber(bucket[3])
-        last_update = legacy and legacy * 1000 or now
-      end
+    -- Buckets written before the switch to milliseconds only carry
+    -- `last_update` in seconds; convert it once.
+    local bucket = redis.call("HMGET", key, "level", "last_update_ms", "last_update")
+    local current_level = tonumber(bucket[1]) or 0 -- Default to empty if new
+    local last_update = tonumber(bucket[2])
+    if not last_update then
+      local legacy = tonumber(bucket[3])
+      last_update = legacy and legacy * 1000 or now
+    end
 
-      -- Leak whole units only, so the stored level stays an integer
-      local elapsed = math.max(0, now - last_update)
-      local leaked = math.floor(elapsed * leak_rate / 1000)
-      local new_level = math.max(0, current_level - leaked)
+    -- Leak whole units only, so the stored level stays an integer
+    local elapsed = math.max(0, now - last_update)
+    local leaked = math.floor(elapsed * leak_rate / 1000)
+    local new_level = math.max(0, current_level - leaked)
 
-      if new_level < capacity then
-        -- Advance the clock only by the time whose leak was actually applied,
-        -- so the sub-unit remainder carries into the next hit. When the leak
-        -- drained the bucket the surplus is discarded and the clock snaps to
-        -- `now`, otherwise a long-idle bucket banks unbounded leak.
-        local new_last_update
-        if new_level == 0 and leaked > 0 then
-          new_last_update = now
-        else
-          new_last_update = last_update + math.floor(leaked * 1000 / leak_rate)
-        end
-
-        states[i] = {new_level + cost, new_last_update, leak_rate}
+    if new_level < capacity then
+      -- Advance the clock only by the time whose leak was actually applied,
+      -- so the sub-unit remainder carries into the next hit. When the leak
+      -- drained the bucket the surplus is discarded and the clock snaps to
+      -- `now`, otherwise a long-idle bucket banks unbounded leak.
+      local new_last_update
+      if new_level == 0 and leaked > 0 then
+        new_last_update = now
       else
-        -- Time in ms until the level drops below capacity, which is when the
-        -- next hit is allowed, counting the time already elapsed towards the
-        -- next leak: leaked + excess units must leak in total since
-        -- last_update. Integer ceiling division, so the wait never rounds down
-        -- into one that is still too short, floored at 1ms.
-        local excess = new_level - capacity + 1
-        local needed = leaked + excess
-        local ready_at = math.floor((needed * 1000 + leak_rate - 1) / leak_rate)
-        wait = math.max(wait, math.max(ready_at - elapsed, 1))
+        new_last_update = last_update + math.floor(leaked * 1000 / leak_rate)
       end
-    end
 
-    -- Any denial adds nothing, and the caller waits for the slowest bucket
-    if wait > 0 then
-      return {0, wait}
+      states[i] = {new_level + cost, new_last_update, leak_rate}
+    else
+      -- Time in ms until the level drops below capacity, which is when the
+      -- next hit is allowed, counting the time already elapsed towards the
+      -- next leak: leaked + excess units must leak in total since
+      -- last_update. Integer ceiling division, so the wait never rounds down
+      -- into one that is still too short, floored at 1ms.
+      local excess = new_level - capacity + 1
+      local needed = leaked + excess
+      local ready_at = math.floor((needed * 1000 + leak_rate - 1) / leak_rate)
+      wait = math.max(wait, math.max(ready_at - elapsed, 1))
     end
-
-    -- Second pass: every bucket allowed, add to all of them
-    local reply = {1}
-    for i, key in ipairs(KEYS) do
-      local new_level, new_last_update, leak_rate = unpack(states[i])
-      redis.call("HSET", key, "level", new_level, "last_update_ms", new_last_update)
-      redis.call("HDEL", key, "last_update")
-      -- Set TTL to time needed to leak current level plus a small buffer
-      local time_to_empty = math.ceil(new_level / leak_rate)
-      redis.call("EXPIRE", key, time_to_empty + 60) -- Add 60 second buffer
-      reply[i + 1] = new_level
-    end
-    return reply
-    """
   end
+
+  -- Any denial adds nothing, and the caller waits for the slowest bucket
+  if wait > 0 then
+    return {0, wait}
+  end
+
+  -- Second pass: every bucket allowed, add to all of them
+  local reply = {1}
+  for i, key in ipairs(KEYS) do
+    local new_level, new_last_update, leak_rate = unpack(states[i])
+    redis.call("HSET", key, "level", new_level, "last_update_ms", new_last_update)
+    redis.call("HDEL", key, "last_update")
+    -- Set TTL to time needed to leak current level plus a small buffer
+    local time_to_empty = math.ceil(new_level / leak_rate)
+    redis.call("EXPIRE", key, time_to_empty + 60) -- Add 60 second buffer
+    reply[i + 1] = new_level
+  end
+  return reply
+  """
+  @script_sha Base.encode16(:crypto.hash(:sha, @script), case: :lower)
+
+  # Module attributes are read where they are used, so the functions above
+  # reach the script through these.
+  defp script, do: @script
+  defp script_sha, do: @script_sha
 end

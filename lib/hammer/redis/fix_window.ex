@@ -150,7 +150,8 @@ defmodule Hammer.Redis.FixWindow do
 
     Hammer.Redis.eval_many!(
       name,
-      hit_many_script(),
+      script_sha(),
+      script(),
       buckets,
       fn {_, scale, limit, increment} ->
         expires_at = window_end(scale, now)
@@ -164,37 +165,41 @@ defmodule Hammer.Redis.FixWindow do
   # wait_ms in ARGV) and increments them only if all of them stay within
   # their limit. Returns {1, count_1, ..., count_n} on allow, or {0, wait_ms}
   # with the longest wait among the denying windows.
-  defp hit_many_script do
-    """
-    local denied = false
-    local wait = 0
+  @script """
+  local denied = false
+  local wait = 0
 
-    -- First pass: check every counter, writing nothing
-    for i, key in ipairs(KEYS) do
-      local limit = tonumber(ARGV[4 * i - 3])
-      local increment = tonumber(ARGV[4 * i - 2])
-      local count = tonumber(redis.call("GET", key)) or 0
+  -- First pass: check every counter, writing nothing
+  for i, key in ipairs(KEYS) do
+    local limit = tonumber(ARGV[4 * i - 3])
+    local increment = tonumber(ARGV[4 * i - 2])
+    local count = tonumber(redis.call("GET", key)) or 0
 
-      if count + increment > limit then
-        denied = true
-        wait = math.max(wait, tonumber(ARGV[4 * i]))
-      end
+    if count + increment > limit then
+      denied = true
+      wait = math.max(wait, tonumber(ARGV[4 * i]))
     end
-
-    -- Any denial increments nothing, and the caller waits for the slowest window
-    if denied then
-      return {0, wait}
-    end
-
-    -- Second pass: every counter allowed, increment all of them
-    local reply = {1}
-    for i, key in ipairs(KEYS) do
-      reply[i + 1] = redis.call("INCRBY", key, ARGV[4 * i - 2])
-      redis.call("PEXPIREAT", key, ARGV[4 * i - 1], "NX")
-    end
-    return reply
-    """
   end
+
+  -- Any denial increments nothing, and the caller waits for the slowest window
+  if denied then
+    return {0, wait}
+  end
+
+  -- Second pass: every counter allowed, increment all of them
+  local reply = {1}
+  for i, key in ipairs(KEYS) do
+    reply[i + 1] = redis.call("INCRBY", key, ARGV[4 * i - 2])
+    redis.call("PEXPIREAT", key, ARGV[4 * i - 1], "NX")
+  end
+  return reply
+  """
+  @script_sha Base.encode16(:crypto.hash(:sha, @script), case: :lower)
+
+  # Module attributes are read where they are used, so the functions above
+  # reach the script through these.
+  defp script, do: @script
+  defp script_sha, do: @script_sha
 
   @doc false
   @spec inc(
