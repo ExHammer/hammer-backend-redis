@@ -230,17 +230,46 @@ defmodule Hammer.Redis do
   @doc false
   # Runs a `hit_many`-style script over the normalized buckets. The script
   # replies {1, value_1, ..., value_n} on allow or {0, wait_ms} on deny.
-  @spec eval_many!(Redix.connection(), String.t(), [tuple(), ...], (tuple() -> list()), timeout()) ::
-          {:allow, [non_neg_integer()]} | {:deny, non_neg_integer()}
-  def eval_many!(name, script, buckets, bucket_args, timeout) do
+  @spec eval_many!(
+          Redix.connection(),
+          String.t(),
+          String.t(),
+          [tuple(), ...],
+          (tuple() -> list()),
+          timeout()
+        ) :: {:allow, [non_neg_integer()]} | {:deny, non_neg_integer()}
+  def eval_many!(name, sha, script, buckets, bucket_args, timeout) do
     keys = Enum.map(buckets, &elem(&1, 0))
     args = Enum.flat_map(buckets, bucket_args)
-    command = ["EVAL", script, length(keys)] ++ keys ++ args
 
-    case Redix.command(name, command, timeout: timeout) do
-      {:ok, [1 | values]} -> {:allow, values}
-      {:ok, [0, wait]} -> {:deny, wait}
-      {:error, error} -> raise error
+    case eval!(name, sha, script, keys, args, timeout) do
+      [1 | values] -> {:allow, values}
+      [0, wait] -> {:deny, wait}
+    end
+  end
+
+  @doc false
+  # Runs a script by its SHA1 (`EVALSHA`), so the script body is not sent to
+  # Redis and hashed there on every call. Redis answers NOSCRIPT when it does
+  # not hold the script: the first call, or after a restart, a failover or a
+  # SCRIPT FLUSH. `EVAL` then runs it and caches it again.
+  #
+  # Redis caches one entry per distinct script body, so `script` must be a
+  # compile-time constant: everything that varies goes in `keys` and `args`.
+  @spec eval!(Redix.connection(), String.t(), String.t(), [String.t()], list(), timeout()) ::
+          term()
+  def eval!(name, sha, script, keys, args, timeout) do
+    tail = [length(keys)] ++ keys ++ args
+
+    case Redix.command(name, ["EVALSHA", sha | tail], timeout: timeout) do
+      {:ok, reply} ->
+        reply
+
+      {:error, %Redix.Error{message: "NOSCRIPT" <> _}} ->
+        Redix.command!(name, ["EVAL", script | tail], timeout: timeout)
+
+      {:error, error} ->
+        raise error
     end
   end
 

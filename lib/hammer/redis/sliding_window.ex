@@ -127,21 +127,8 @@ defmodule Hammer.Redis.SlidingWindow do
   end
 
   defp eval(name, prefix, key, scale, [mode, limit, amount], timeout) do
-    command = [
-      "EVAL",
-      redis_script(),
-      "1",
-      redis_key(prefix, key, scale),
-      mode,
-      scale,
-      limit,
-      amount
-    ]
-
-    case Redix.command(name, command, timeout: timeout) do
-      {:ok, reply} -> reply
-      {:error, error} -> raise error
-    end
+    keys = [redis_key(prefix, key, scale)]
+    Hammer.Redis.eval!(name, script_sha(), script(), keys, [mode, scale, limit, amount], timeout)
   end
 
   # One set per key and scale, shared by hit/inc/set/get. The window slides,
@@ -156,59 +143,63 @@ defmodule Hammer.Redis.SlidingWindow do
   #
   # Scores are seconds with a millisecond fraction, so entries written by
   # earlier versions (whole seconds) are still counted and trimmed correctly.
-  defp redis_script do
-    """
-    local key = KEYS[1]
-    local mode = ARGV[1]
-    local window_ms = tonumber(ARGV[2])
-    local limit = tonumber(ARGV[3])
-    local amount = tonumber(ARGV[4])
+  @script """
+  local key = KEYS[1]
+  local mode = ARGV[1]
+  local window_ms = tonumber(ARGV[2])
+  local limit = tonumber(ARGV[3])
+  local amount = tonumber(ARGV[4])
 
-    local time = redis.call("TIME")
-    local now_ms = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
-    -- An entry is in the window while its score is > threshold
-    local threshold = string.format("%.3f", (now_ms - window_ms) / 1000)
+  local time = redis.call("TIME")
+  local now_ms = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+  -- An entry is in the window while its score is > threshold
+  local threshold = string.format("%.3f", (now_ms - window_ms) / 1000)
 
-    if mode == "get" then
-      return redis.call("ZCOUNT", key, "(" .. threshold, "+inf")
-    end
-
-    redis.call("ZREMRANGEBYSCORE", key, "-inf", threshold)
-    local count = redis.call("ZCARD", key)
-
-    if mode == "set" then
-      redis.call("DEL", key)
-      count = 0
-    end
-
-    if mode == "hit" and count + amount > limit then
-      -- Deny with the time until enough of the oldest entries leave the
-      -- window for this hit to fit: the (count + amount - limit)-th oldest.
-      -- A hit larger than the limit never fits; answer with a full window.
-      local needed = count + amount - limit
-      if needed > count then
-        return {0, window_ms}
-      end
-      local entry = redis.call("ZRANGE", key, needed - 1, needed - 1, "WITHSCORES")
-      local entry_ms = math.floor(tonumber(entry[2]) * 1000 + 0.5)
-      return {0, math.max(entry_ms + window_ms - now_ms, 1)}
-    end
-
-    -- Members only need to be unique. Two calls in the same microsecond see
-    -- different counts, since entries from that instant can't be trimmed yet.
-    local score = string.format("%.3f", now_ms / 1000)
-    for i = 1, amount do
-      redis.call("ZADD", key, score, time[1] .. time[2] .. "-" .. count .. "-" .. i)
-    end
-
-    if amount > 0 then
-      redis.call("PEXPIRE", key, window_ms)
-    end
-
-    if mode == "hit" then
-      return {1, count + amount}
-    end
-    return count + amount
-    """
+  if mode == "get" then
+    return redis.call("ZCOUNT", key, "(" .. threshold, "+inf")
   end
+
+  redis.call("ZREMRANGEBYSCORE", key, "-inf", threshold)
+  local count = redis.call("ZCARD", key)
+
+  if mode == "set" then
+    redis.call("DEL", key)
+    count = 0
+  end
+
+  if mode == "hit" and count + amount > limit then
+    -- Deny with the time until enough of the oldest entries leave the
+    -- window for this hit to fit: the (count + amount - limit)-th oldest.
+    -- A hit larger than the limit never fits; answer with a full window.
+    local needed = count + amount - limit
+    if needed > count then
+      return {0, window_ms}
+    end
+    local entry = redis.call("ZRANGE", key, needed - 1, needed - 1, "WITHSCORES")
+    local entry_ms = math.floor(tonumber(entry[2]) * 1000 + 0.5)
+    return {0, math.max(entry_ms + window_ms - now_ms, 1)}
+  end
+
+  -- Members only need to be unique. Two calls in the same microsecond see
+  -- different counts, since entries from that instant can't be trimmed yet.
+  local score = string.format("%.3f", now_ms / 1000)
+  for i = 1, amount do
+    redis.call("ZADD", key, score, time[1] .. time[2] .. "-" .. count .. "-" .. i)
+  end
+
+  if amount > 0 then
+    redis.call("PEXPIRE", key, window_ms)
+  end
+
+  if mode == "hit" then
+    return {1, count + amount}
+  end
+  return count + amount
+  """
+  @script_sha Base.encode16(:crypto.hash(:sha, @script), case: :lower)
+
+  # Module attributes are read where they are used, so the functions above
+  # reach the script through these.
+  defp script, do: @script
+  defp script_sha, do: @script_sha
 end
