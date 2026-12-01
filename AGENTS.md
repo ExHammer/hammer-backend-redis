@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`hammer_backend_redis` is a Redis backend for the [Hammer](https://hex.pm/packages/hammer) rate-limiting library. It is a Hex library (no application of its own, no supervision tree, no database schema) used by other Elixir apps via `use Hammer, backend: Hammer.Redis`. Each rate limiter is a single named `Redix` connection; all limiting logic runs atomically inside Redis (Lua `EVAL` scripts or pipelined commands). Maintainers: Emmanuel Pinault, June Kelly. Released to Hex by pushing a git tag.
+`hammer_backend_redis` is a Redis backend for the [Hammer](https://hex.pm/packages/hammer) rate-limiting library. It is a Hex library (no application of its own, no supervision tree, no database schema) used by other Elixir apps via `use Hammer, backend: Hammer.Redis`. Each rate limiter is a single named `Redix` connection; all limiting logic runs atomically inside Redis (Lua scripts or pipelined commands). Maintainers: Emmanuel Pinault, June Kelly. Released to Hex by pushing a git tag.
 
 The `origin` remote is `git@github.com:ExHammer/hammer-backend-redis.git`, i.e. this checkout is **upstream (ExHammer)** with default branch `master`.
 
@@ -8,11 +8,11 @@ The `origin` remote is `git@github.com:ExHammer/hammer-backend-redis.git`, i.e. 
 
 | Item | Value |
 |---|---|
-| Package / app | `:hammer_backend_redis` (version `@version` in `mix.exs`, currently 7.3.0) |
+| Package / app | `:hammer_backend_redis` (version `@version` in `mix.exs`, currently 7.4.0) |
 | Root module | `Hammer.Redis` (mix project: `Hammer.Redis.MixProject`) |
 | Elixir (mix.exs) | `~> 1.14`; dev toolchain in `.tool-versions` / `mise.toml`: Elixir 1.20.4-otp-29, Erlang 29.0.5 |
 | CI matrix | Elixir 1.17-1.20 on OTP 26-29 |
-| Runtime deps | `hammer ~> 7.0` (lock: 7.5.0), `redix ~> 1.5` (lock: 1.9.2) |
+| Runtime deps | `hammer ~> 7.0` (lock: 7.5.1), `redix ~> 1.5` (lock: 1.10.0) |
 | Dev/test deps | `credo`, `dialyxir` (dev only), `ex_doc` (dev only), `benchee` (`:bench` env only) |
 | Redis | **7.0+ required** (`PEXPIREAT ... NX` in fixed window); tests use `redis:latest` |
 | CI | GitHub Actions (`.github/workflows/ci.yml`, `publish.yml`), Dependabot |
@@ -60,7 +60,7 @@ Release: see "Workflow" below.
 ```
 lib/hammer/
   redis.ex                 # Hammer.Redis: __before_compile__ macro (the backend entry point), start_link/1,
-                           #   shared helpers normalize_buckets!/3, eval_many!/5, pipeline!/3
+                           #   shared helpers normalize_buckets!/3, eval!/6, eval_many!/6, pipeline!/3
   redis/
     fix_window.ex          # Hammer.Redis.FixWindow   (default algorithm)
     sliding_window.ex      # Hammer.Redis.SlidingWindow  (sorted set, Lua)
@@ -84,15 +84,15 @@ bench/base.exs             # Benchee script (MIX_ENV=bench)
 
 ### Redis access patterns
 - Fix window: pipelined `INCRBY` + `PEXPIREAT ... NX` (key includes the window start); `hit_many` is a Lua script.
-- Sliding window, token bucket, leaky bucket: Lua scripts run with `EVAL` through `Redix.command/3`, using `redis.call("TIME")` as the clock so app-node clock skew does not matter.
-- `hit_many/1` is all-or-nothing: scripts read every bucket first, write only if all allow, reply `{1, v1..vn}` or `{0, wait_ms}`. `Hammer.Redis.eval_many!/5` decodes that. On Redis Cluster all keys in one call must share a hash tag (`{user_123}`).
+- Sliding window, token bucket, leaky bucket: Lua scripts run through `Hammer.Redis.eval!/6` (`EVALSHA`, falling back to `EVAL` on `NOSCRIPT`), using `redis.call("TIME")` as the clock so app-node clock skew does not matter.
+- `hit_many/1` is all-or-nothing: scripts read every bucket first, write only if all allow, reply `{1, v1..vn}` or `{0, wait_ms}`. `Hammer.Redis.eval_many!/6` decodes that. On Redis Cluster all keys in one call must share a hash tag (`{user_123}`).
 - Redis error replies are raised as `Redix.Error` (`pipeline!/3` explicitly checks reply lists, since `Redix.pipeline!` only raises on connection errors).
 
 ## Conventions
 
 - Formatter: default `mix format` config (`.formatter.exs` only lists inputs); default 98-column line length. Credo runs `--strict` with the near-default `.credo.exs`; use `# credo:disable-for-next-line ...` sparingly (one exists in `redis.ex`).
 - Every public module has a `@moduledoc` with a runnable example; public algorithm functions have `@doc` and `@spec`. Internal helpers in `Hammer.Redis` are `@doc false`.
-- Lua scripts live as heredoc strings inside the algorithm module (e.g. `redis_script/0` in `token_bucket.ex`). Keys are built by a private `redis_key/2` from `prefix` and the user key; never build keys elsewhere.
+- Lua scripts live as a `@script` heredoc at the bottom of the algorithm module, with its SHA1 in `@script_sha` (see `token_bucket.ex`). The script must stay a compile-time constant: Redis caches one entry per distinct script body, so a script built from call arguments would fill the script cache. Keys are built by a private `redis_key/2` from `prefix` and the user key; never build keys elsewhere.
 - Time is integer milliseconds everywhere. Token/leaky bucket state lives in a hash with `level` and `last_update_ms` (legacy `last_update` seconds is migrated on next hit and `HDEL`ed). Preserve backwards compatibility of stored Redis data across releases; the CHANGELOG records each such case.
 - Validate user input in Elixir before the script runs (see `normalize_buckets!/3`): a script that fails mid-write breaks atomicity.
 - Errors: raise (`ArgumentError` for bad options/arguments, `Redix.Error` for Redis replies). Return values are only `{:allow, n}` / `{:deny, ms}` tuples or counts.

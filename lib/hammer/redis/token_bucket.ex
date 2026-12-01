@@ -147,7 +147,14 @@ defmodule Hammer.Redis.TokenBucket do
   end
 
   defp eval(connection_name, buckets, timeout) do
-    Hammer.Redis.eval_many!(connection_name, redis_script(), buckets, &script_args/1, timeout)
+    Hammer.Redis.eval_many!(
+      connection_name,
+      script_sha(),
+      script(),
+      buckets,
+      &script_args/1,
+      timeout
+    )
   end
 
   defp script_args({_, refill_rate, capacity, cost}), do: [capacity, refill_rate, cost]
@@ -192,93 +199,97 @@ defmodule Hammer.Redis.TokenBucket do
   # ARGV) and consumes tokens only if all of them allow. Returns
   # {1, level_1, ..., level_n} on allow, or {0, wait_ms} with the longest wait
   # among the denying buckets. A single hit is the one-bucket case.
-  defp redis_script do
-    """
-    -- Current time in milliseconds. Whole-second resolution only credits
-    -- tokens when the second rolls over, in one lump of refill_rate tokens:
-    -- when refill_rate > capacity the lump overflows and sustained throughput
-    -- is capped at capacity/sec, and a sub-second wait can't be expressed.
-    local time = redis.call("TIME")
-    local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+  @script """
+  -- Current time in milliseconds. Whole-second resolution only credits
+  -- tokens when the second rolls over, in one lump of refill_rate tokens:
+  -- when refill_rate > capacity the lump overflows and sustained throughput
+  -- is capped at capacity/sec, and a sub-second wait can't be expressed.
+  local time = redis.call("TIME")
+  local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 
-    local states = {}
-    local wait = 0
+  local states = {}
+  local wait = 0
 
-    -- First pass: refill every bucket and check it, writing nothing
-    for i, key in ipairs(KEYS) do
-      local capacity = tonumber(ARGV[3 * i - 2])
-      local refill_rate = tonumber(ARGV[3 * i - 1])
-      local cost = tonumber(ARGV[3 * i])
+  -- First pass: refill every bucket and check it, writing nothing
+  for i, key in ipairs(KEYS) do
+    local capacity = tonumber(ARGV[3 * i - 2])
+    local refill_rate = tonumber(ARGV[3 * i - 1])
+    local cost = tonumber(ARGV[3 * i])
 
-      -- Buckets written before the switch to milliseconds only carry
-      -- `last_update` in seconds; convert it once.
-      local bucket = redis.call("HMGET", key, "level", "last_update_ms", "last_update")
-      local current_level = tonumber(bucket[1]) or capacity -- Default to capacity if new
-      local last_update = tonumber(bucket[2])
-      if not last_update then
-        local legacy = tonumber(bucket[3])
-        last_update = legacy and legacy * 1000 or now
-      end
+    -- Buckets written before the switch to milliseconds only carry
+    -- `last_update` in seconds; convert it once.
+    local bucket = redis.call("HMGET", key, "level", "last_update_ms", "last_update")
+    local current_level = tonumber(bucket[1]) or capacity -- Default to capacity if new
+    local last_update = tonumber(bucket[2])
+    if not last_update then
+      local legacy = tonumber(bucket[3])
+      last_update = legacy and legacy * 1000 or now
+    end
 
-      -- Calculate tokens to add since last update
-      local elapsed = math.max(0, now - last_update)
-      local new_tokens = math.floor(elapsed * refill_rate / 1000)
-      local current_tokens = math.min(capacity, current_level + new_tokens)
+    -- Calculate tokens to add since last update
+    local elapsed = math.max(0, now - last_update)
+    local new_tokens = math.floor(elapsed * refill_rate / 1000)
+    local current_tokens = math.min(capacity, current_level + new_tokens)
 
-      if current_tokens >= cost then
-        -- Advance the clock only by the time whose tokens were actually
-        -- credited, so the sub-token remainder carries into the next hit.
-        -- Stamping `now` unconditionally discards it, and a caller hitting
-        -- faster than one token-period would never refill at all.
-        --
-        -- The exception is an overflowing refill: the surplus is legitimately
-        -- discarded, so the clock snaps to `now` or a long-idle bucket banks
-        -- unbounded credit. That only applies when tokens actually accrued.
-        local new_last_update
-        if current_tokens == capacity and new_tokens > 0 then
-          new_last_update = now
-        else
-          new_last_update = last_update + math.floor(new_tokens * 1000 / refill_rate)
-        end
-
-        states[i] = {current_tokens - cost, new_last_update, capacity, refill_rate}
+    if current_tokens >= cost then
+      -- Advance the clock only by the time whose tokens were actually
+      -- credited, so the sub-token remainder carries into the next hit.
+      -- Stamping `now` unconditionally discards it, and a caller hitting
+      -- faster than one token-period would never refill at all.
+      --
+      -- The exception is an overflowing refill: the surplus is legitimately
+      -- discarded, so the clock snaps to `now` or a long-idle bucket banks
+      -- unbounded credit. That only applies when tokens actually accrued.
+      local new_last_update
+      if current_tokens == capacity and new_tokens > 0 then
+        new_last_update = now
       else
-        -- Time in ms until the bucket holds enough tokens to pay `cost`,
-        -- counting the time already elapsed towards the next token. Unless
-        -- cost > capacity (which can never be paid), a denied bucket was not
-        -- clamped, so it needs new_tokens + deficit tokens in total since
-        -- last_update. Integer ceiling division, so the wait never rounds down
-        -- into one that is still too short, floored at 1ms.
-        local deficit = cost - current_tokens
-        local needed = deficit
-        if cost <= capacity then
-          needed = new_tokens + deficit
-        end
-        local ready_at = math.floor((needed * 1000 + refill_rate - 1) / refill_rate)
-        if cost <= capacity then
-          ready_at = ready_at - elapsed
-        end
-        wait = math.max(wait, math.max(ready_at, 1))
+        new_last_update = last_update + math.floor(new_tokens * 1000 / refill_rate)
       end
-    end
 
-    -- Any denial consumes nothing, and the caller waits for the slowest bucket
-    if wait > 0 then
-      return {0, wait}
+      states[i] = {current_tokens - cost, new_last_update, capacity, refill_rate}
+    else
+      -- Time in ms until the bucket holds enough tokens to pay `cost`,
+      -- counting the time already elapsed towards the next token. Unless
+      -- cost > capacity (which can never be paid), a denied bucket was not
+      -- clamped, so it needs new_tokens + deficit tokens in total since
+      -- last_update. Integer ceiling division, so the wait never rounds down
+      -- into one that is still too short, floored at 1ms.
+      local deficit = cost - current_tokens
+      local needed = deficit
+      if cost <= capacity then
+        needed = new_tokens + deficit
+      end
+      local ready_at = math.floor((needed * 1000 + refill_rate - 1) / refill_rate)
+      if cost <= capacity then
+        ready_at = ready_at - elapsed
+      end
+      wait = math.max(wait, math.max(ready_at, 1))
     end
-
-    -- Second pass: every bucket allowed, consume from all of them
-    local reply = {1}
-    for i, key in ipairs(KEYS) do
-      local final_level, new_last_update, capacity, refill_rate = unpack(states[i])
-      redis.call("HSET", key, "level", final_level, "last_update_ms", new_last_update)
-      redis.call("HDEL", key, "last_update")
-      -- Set TTL to time needed to refill to capacity plus a small buffer
-      local time_to_full = math.ceil((capacity - final_level) / refill_rate)
-      redis.call("EXPIRE", key, time_to_full + 60) -- Add 60 second buffer
-      reply[i + 1] = final_level
-    end
-    return reply
-    """
   end
+
+  -- Any denial consumes nothing, and the caller waits for the slowest bucket
+  if wait > 0 then
+    return {0, wait}
+  end
+
+  -- Second pass: every bucket allowed, consume from all of them
+  local reply = {1}
+  for i, key in ipairs(KEYS) do
+    local final_level, new_last_update, capacity, refill_rate = unpack(states[i])
+    redis.call("HSET", key, "level", final_level, "last_update_ms", new_last_update)
+    redis.call("HDEL", key, "last_update")
+    -- Set TTL to time needed to refill to capacity plus a small buffer
+    local time_to_full = math.ceil((capacity - final_level) / refill_rate)
+    redis.call("EXPIRE", key, time_to_full + 60) -- Add 60 second buffer
+    reply[i + 1] = final_level
+  end
+  return reply
+  """
+  @script_sha Base.encode16(:crypto.hash(:sha, @script), case: :lower)
+
+  # Module attributes are read where they are used, so the functions above
+  # reach the script through these.
+  defp script, do: @script
+  defp script_sha, do: @script_sha
 end

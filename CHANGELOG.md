@@ -1,5 +1,12 @@
 # Changelog
 
+## 7.4.0 - 2026-11-30
+
+### Changed
+
+- Lua scripts (sliding window, token bucket, leaky bucket and every `hit_many/1`) run with `EVALSHA` instead of `EVAL`, so the script body is no longer sent to Redis on every call. When Redis does not hold the script (first call, restart, failover, `SCRIPT FLUSH`) the call falls back to `EVAL`, which caches it again. Each script is a compile-time constant, so Redis caches one entry per algorithm regardless of keys or limits (#177)
+- Bump `redix` to 1.10.0 and `hammer` to 7.5.1 (#170)
+
 ## 7.3.0 - 2026-09-30
 
 ### Added
