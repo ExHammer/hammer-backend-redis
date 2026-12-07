@@ -46,7 +46,7 @@ mix format --check-formatted
 mix deps.unlock --check-unused
 mix dialyzer                  # dev only; not in CI
 ```
-There is no `precommit` alias. Run the four commands above plus the CI test command before committing.
+Run `mix precommit` before committing: it runs the first four commands above plus the CI test command, in the test env. It mirrors CI; keep the two in step. It passes `--include redis`, so it fails without a live Redis instead of skipping.
 
 ### Docs / Bench / Release
 ```bash
