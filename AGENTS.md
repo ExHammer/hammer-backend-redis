@@ -42,6 +42,8 @@ Coverage threshold is 85% (`test_coverage: [summary: [threshold: 85]]`).
 ```bash
 mix compile --warnings-as-errors
 mix credo --strict --format=oneline
+mix deps.audit                 # known CVEs in dependencies (mix_audit); runs in CI, not in precommit
+mix hex.audit                  # Hex advisories and retired packages; runs in CI, not in precommit
 mix format --check-formatted
 mix deps.unlock --check-unused
 mix dialyzer                  # dev only; not in CI
