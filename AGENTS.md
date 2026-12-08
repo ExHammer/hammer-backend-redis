@@ -157,6 +157,7 @@ Per `RELEASE.md` and recent `chore: release X.Y.Z` commits: bump `@version` in `
 - `redis_option` type only lists `:url` and `:name`, but `start_link/1` forwards all keys to `Redix.start_link/1`.
 - CI deletes nothing from Redis between modules; async test modules share one database, so key isolation relies on random keys.
 - `.claude/settings.local.json` holds local permission allowances; do not treat it as project config.
+- Dependency cooldown: `mix.exs` sets `hex: [cooldown: "7d"]`, so `mix deps.get` (for deps without a lock entry) and `mix deps.update` ignore Hex releases published less than 7 days ago. Installs from the existing `mix.lock` are unaffected, and Hex lifts the cooldown for a locked release with a security advisory. Needs Hex >= 2.6.0 (`mix local.hex --force`; older Hex silently ignores it). Dependabot uses the same 7 days. For an urgent fix: `HEX_COOLDOWN=0d mix deps.update <pkg>`. It affects only this repo's own resolution, not downstream users.
 
 ## Code Search
 

@@ -10,3 +10,6 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # Matches `hex: [cooldown: "7d"]` in mix.exs
+    cooldown:
+      default-days: 7

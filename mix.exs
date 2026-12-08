@@ -15,6 +15,7 @@ defmodule Hammer.Redis.MixProject do
       aliases: aliases(),
       docs: docs(),
       package: package(),
+      hex: hex(),
       test_coverage: [summary: [threshold: 85]]
     ]
   end
@@ -59,6 +60,13 @@ defmodule Hammer.Redis.MixProject do
       {:hammer, "~> 7.0"},
       {:redix, "~> 1.5"}
     ]
+  end
+
+  # Supply-chain hardening: ignore Hex releases published less than 7 days ago
+  # when resolving dependencies (requires Hex >= 2.6.0). Only affects this repo,
+  # not downstream users. Urgent bypass: `HEX_COOLDOWN=0d mix deps.update <pkg>`.
+  defp hex do
+    [cooldown: "7d"]
   end
 
   defp package do
